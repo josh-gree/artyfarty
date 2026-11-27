@@ -3,3 +3,4 @@ __pycache__/
 *.png
 .venv/
 *.egg-info/
+rust/target/
