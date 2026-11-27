@@ -2,10 +2,10 @@
 //! that thickens, distorts, gains colour and shatters into a polychrome nest, overlaid with sweeping
 //! bristled marker strokes.
 //!
-//! So far: the geometry (grid layout, bounds, overlay mapping), the order→chaos field maths, and the
-//! paper and film grain.
+//! So far: the geometry, the order→chaos field maths, the paper and film grain, the marker stroke, and the
+//! grid of cells.
 
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use tiny_skia::Pixmap;
 
@@ -30,6 +30,17 @@ const LEG_SPAN: f64 = 1545.0;
 const ANCHOR: f64 = 1290.0;
 const AX: f64 = (ANCHOR - LEG_X0) / LEG_SPAN;
 const AY: f64 = (ANCHOR - LEG_Y0) / LEG_SPAN;
+
+// Colour pools: indices into the 11-slot palette (0 red, 1 vermilion, 2 maroon, 3 deep blue, 4 light blue,
+// 5 orange, 6 yellow, 7 green, 8 teal, 9 pink, 10 purple). Repeats make a colour more likely.
+/// Coloured rings away from the chaos core.
+const EDGE_COLORS: &[usize] = &[0, 0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 8, 8, 9, 9, 10, 10];
+/// The chaos core and the shatter nest: richer in oranges, yellows, greens and pinks.
+const NEST_COLORS: &[usize] = &[0, 0, 1, 1, 2, 3, 4, 4, 5, 5, 5, 6, 6, 6, 7, 7, 7, 8, 8, 9, 9, 9, 10, 10];
+/// Accent rings in the top-left (calmest) corner cells: warm reds.
+const TL_WARM_COLORS: &[usize] = &[0, 0, 0, 1];
+/// Accent rings in other calm cells, and colours on the calm side generally: mostly reds.
+const TL_ACCENT_COLORS: &[usize] = &[0, 0, 0, 0, 1, 1, 2, 3, 6, 8];
 
 /// An axis-aligned rectangle, from (x0, y0) to (x1, y1).
 #[derive(Debug, Clone, Copy)]
@@ -183,43 +194,274 @@ impl Renderer {
         let mut pixmap = Pixmap::new(gw, gh).expect("image size must not be zero");
 
         self.paint_paper(&mut pixmap, scale);
-        let canvas = Canvas::new(pixmap, scale);
-        // The haze, cells, nest, mid-field strokes and hero strokes are drawn here in later steps.
+        let mut canvas = Canvas::new(pixmap, scale);
+        // Each layer draws from its own random stream (k = 1..5), so changing one layer's randomness does
+        // not reshuffle the others. The haze (1), nest (3), mid-field strokes (4) and hero strokes (5) are
+        // drawn here in later steps.
+        let mut rng = rng::stream(self.seed, 2);
+        for r in 0..self.rows {
+            for c in 0..self.cols {
+                self.draw_cell(&mut canvas, &mut rng, c, r);
+            }
+        }
         let mut pixmap = canvas.into_pixmap();
         self.add_grain(&mut pixmap);
         pixmap
     }
 
-    /// TEMPORARY check for step 7, removed once the real layers exist: a sheet of test strokes on paper.
-    /// The same strokes are drawn by a Python script for comparison.
-    pub fn render_stroke_sheet(&self, scale: f64) -> Pixmap {
-        let gw = (W * scale).round() as u32;
-        let gh = (H * scale).round() as u32;
-        let mut pixmap = Pixmap::new(gw, gh).expect("image size must not be zero");
-        self.paint_paper(&mut pixmap, scale);
-        let mut canvas = Canvas::new(pixmap, scale);
-        let mut rng = rng::stream(self.seed, 5);
-        let (ink, pal) = (self.ink, self.palette);
-        #[rustfmt::skip]
-        let strokes = [
-            // x1, y1, x2, y2, colour, width, alpha, taper
-            (300.0, 300.0, 800.0, 300.0, ink, 7.8, 0.96, 0.16),     // calm ink lines
-            (300.0, 380.0, 800.0, 380.0, ink, 9.0, 0.96, 0.30),
-            (300.0, 460.0, 800.0, 470.0, ink, 11.0, 0.96, 0.45),
-            (950.0, 300.0, 1450.0, 330.0, pal[0], 14.0, 0.96, 0.45), // medium coloured strokes
-            (950.0, 420.0, 1450.0, 400.0, pal[3], 17.0, 0.96, 0.60),
-            (950.0, 520.0, 1450.0, 560.0, pal[7], 20.0, 0.92, 0.62),
-            (300.0, 700.0, 1400.0, 820.0, pal[10], 46.0, 0.90, 0.48), // big hero strokes
-            (350.0, 1000.0, 1350.0, 900.0, pal[5], 40.0, 0.90, 0.48),
-            (300.0, 1150.0, 1400.0, 1350.0, pal[2], 36.0, 0.90, 0.48),
-            (1550.0, 300.0, 1520.0, 1400.0, ink, 9.0, 0.96, 0.30),  // a long vertical ink line
-        ];
-        for (x1, y1, x2, y2, col, w, alpha, taper) in strokes {
-            self.marker(&mut canvas, &mut rng, (x1, y1), (x2, y2), col, w, alpha, taper);
+    // ------------------------------------------------------------ colour
+
+    /// Choose a colour for a mark in a cell at field position (u, v), near (x, y). Python: `pick_color`.
+    ///
+    /// With `allow_black`, the mark may stay ink: the chance of colour rises toward the chaotic corner and
+    /// with `color_amount`. Calm-side marks get the warm accent colours; others draw from the edge pool, or
+    /// the richer nest pool in the chaos core. A quarter of the time the colour comes from 2D noise instead,
+    /// so neighbouring marks share colours in patches.
+    #[allow(clippy::too_many_arguments)]
+    fn pick_color(&self, rng: &mut Rng, u: f64, v: f64, x: f64, y: f64, allow_black: bool, in_nest: bool) -> Color {
+        let core = self.chaos_core(u, v);
+        let edge = 0.5 * (u + v);
+        if allow_black {
+            let p_color = (0.18 + 0.36 * edge.max(0.0).powf(1.1) + 0.58 * core) * self.p.color_amount;
+            if rng.random::<f64>() > constrain(p_color, 0.0, 0.96) {
+                return self.ink;
+            }
         }
-        let mut pixmap = canvas.into_pixmap();
-        self.add_grain(&mut pixmap);
-        pixmap
+        if u + v < 0.55 {
+            return self.palette[*TL_ACCENT_COLORS.choose(rng).unwrap()];
+        }
+        let pool = if in_nest { NEST_COLORS } else { EDGE_COLORS };
+        if rng.random::<f64>() < 0.24 {
+            let n = self.noise.get2(x * 0.0026 + 13.0, y * 0.0026 + 29.0);
+            let idx = ((n * pool.len() as f64) as usize).min(pool.len() - 1);
+            return self.palette[pool[idx]];
+        }
+        self.palette[*pool.choose(rng).unwrap()]
+    }
+
+    // ------------------------------------------------------------ cells
+
+    /// Draw cell (c, r): its concentric rings, some replaced by shards in the chaos core, plus extra shapes
+    /// piled on in disordered cells. Python: `_draw_cell`.
+    fn draw_cell(&self, canvas: &mut Canvas, rng: &mut Rng, c: u32, r: u32) {
+        let p = &self.p;
+        let (b, cs, cell) = (&self.bounds, self.cs, self.cell);
+        let (u, v) = self.field_uv(c, r);
+        let gd = self.geom_disorder(u, v);
+        let core = self.chaos_core(u, v);
+
+        // The cell's centre, drifted off its grid position more as disorder grows.
+        let base_cx = self.gx0 + c as f64 * self.pitch_x + cell / 2.0;
+        let base_cy = self.gy0 + r as f64 * self.pitch_y + cell / 2.0;
+        let max_shift = (2.0 + gd * 28.0 * p.drift) * cs;
+        let cx = b.cell.clamp_x(base_cx + rng.random_range(-max_shift..=max_shift));
+        let cy = b.cell.clamp_y(base_cy + rng.random_range(-max_shift..=max_shift));
+
+        // Stroke width rises from weight_min to weight_max with progress toward chaos.
+        let prog = constrain(0.5 * u + 0.5 * v + 0.25 * u * v, 0.0, 1.0);
+        let cell_w = lerp(p.weight_min, p.weight_max, prog.powf(0.88)) * cs.sqrt();
+
+        // Calm cells sometimes get an extra ring (always the top three of the first column).
+        let base_rings = p.rings as usize;
+        let extra_ring = gd < 0.22 && ((c == 0 && r < 3) || rng.random::<f64>() < 0.36);
+        let rings = if extra_ring { base_rings + 1 } else { base_rings };
+        let inner = cell * p.inner_size * if extra_ring { 27.0 / 33.0 } else { 1.0 };
+        let inset = (cell - inner) / (2.0 * rings.saturating_sub(1).max(1) as f64);
+
+        // Calm cells: maybe one coloured accent ring (outer, or inner and sometimes the one outside it).
+        let calm = u < 0.45 && v < 0.45 && gd < 0.36;
+        let mut accent: Option<(Color, usize, bool)> = None; // (colour, ring, double the inner ring)
+        if calm && !(c == 0 && r == 0) && rng.random::<f64>() < p.calm_accent {
+            let pool = if c <= 2 && r <= 2 { TL_WARM_COLORS } else { TL_ACCENT_COLORS };
+            let color = self.palette[*pool.choose(rng).unwrap()];
+            let ring = if rng.random::<f64>() < 0.44 { 0 } else { rings.saturating_sub(1) };
+            let double_inner = ring + 1 == rings && rng.random::<f64>() < 0.45;
+            accent = Some((color, ring, double_inner));
+        }
+
+        // Middle cells: maybe force one ring (often the outer one) to take colour.
+        let mut forced: Option<usize> = None;
+        if !calm && core < 0.55 {
+            let force_p = if r <= 2 { 0.52 } else { 0.74 } * p.color_amount.min(1.3);
+            if rng.random::<f64>() < force_p {
+                forced = Some(if rng.random::<f64>() < 0.55 {
+                    0
+                } else {
+                    rng.random_range(1.0..=(rings as f64).max(1.0)) as usize
+                });
+            }
+        }
+
+        let ca = p.color_amount;
+        for i in 0..rings {
+            let s = cell - 2.0 * inset * i as f64; // this ring's size
+            if s < 18.0 * cs.min(1.0) {
+                break; // too small to draw
+            }
+            let ring_frac = if rings > 1 { i as f64 / (rings - 1) as f64 } else { 0.0 };
+            let is_outer = i == 0;
+            let is_inner = i + 2 >= rings;
+
+            // Colour: calm cells are ink except their accent; the chaos core is nearly all colour; in
+            // between, the chance of colour rises with disorder and core, favouring the outer rings.
+            let col = if calm {
+                match accent {
+                    Some((color, ring, double_inner)) if i == ring || (double_inner && i + 2 == rings) => color,
+                    _ => self.ink,
+                }
+            } else if core > 0.58 {
+                if rng.random::<f64>() < 0.05 { self.ink } else { self.pick_color(rng, u, v, cx, cy, false, true) }
+            } else {
+                let upper_bias = if r <= 3 { -0.10 } else { 0.0 };
+                let base_p = (0.11 + 0.30 * gd + 0.66 * core + upper_bias) * ca;
+                let boost = if is_outer { 0.15 } else if is_inner { 0.10 } else { -0.08 };
+                let chance = constrain(base_p + boost * ca.min(1.0), 0.05 * ca.min(1.0), 0.94);
+                if forced == Some(i) || rng.random::<f64>() < chance {
+                    self.pick_color(rng, u, v, cx, cy, false, core > 0.3)
+                } else {
+                    self.ink
+                }
+            };
+
+            // In the chaos core a ring may shatter into a shard instead.
+            if core > 0.52 && rng.random::<f64>() < core * 0.88 * p.shatter {
+                let edges = if rng.random::<f64>() < 0.45 { 2 } else { 3 };
+                let sx = b.shard_c.clamp_x(cx + rng.random_range(-46.0..=46.0) * cs);
+                let sy = b.shard_c.clamp_y(cy + rng.random_range(-46.0..=46.0) * cs);
+                let rad = s * rng.random_range(0.45..=0.74);
+                let w = cell_w * rng.random_range(0.95..=1.25);
+                self.shard(canvas, rng, sx, sy, rad, edges, w, col);
+                continue;
+            }
+
+            // Inner rings of disordered cells may lose a side.
+            let sides = p.sides as usize;
+            let drop_side = is_inner && gd > 0.28 && rng.random::<f64>() < (gd - 0.2) * 1.45 * p.triangles;
+            let sides = if drop_side { sides.saturating_sub(1).max(3) } else { sides };
+
+            // Each ring drifts, twists, jitters and overshoots more as disorder grows (inner rings most).
+            let ring_shift = gd * (12.0 + 22.0 * ring_frac) * p.drift * cs;
+            let rx = b.ring.clamp_x(cx + rng.random_range(-ring_shift..=ring_shift));
+            let ry = b.ring.clamp_y(cy + rng.random_range(-ring_shift..=ring_shift));
+            let rot_amp = 0.008 + gd.powf(1.25) * (0.36 + 0.62 * ring_frac) * p.rotation;
+            let rot = rng.random_range(-rot_amp..=rot_amp);
+            let jit = (if gd < 0.14 { 1.1 } else { 1.7 }
+                + gd.powf(1.12) * (20.0 + 18.0 * ring_frac)
+                + if is_inner && gd > 0.14 { 2.0 } else { 0.0 })
+                * p.corner_jitter
+                * cs;
+            let rad = (s / 2.0) * (1.0 + rng.random_range(-0.08..=0.16) * gd);
+            let over = if gd < 0.16 { rng.random_range(-0.8..=2.5) } else { rng.random_range(2.0..=6.0 + gd * 19.0) }
+                * p.overshoot
+                * cs;
+            let w = cell_w * if is_outer { rng.random_range(1.0..=1.16) } else { rng.random_range(0.88..=1.08) };
+            let taper = constrain(0.16 + gd * 0.54, 0.16, 0.66);
+            self.poly(canvas, rng, (rx, ry), rad, sides, rot, jit, over, w, col, taper);
+        }
+
+        // Disordered cells get extra shards and small polygons piled on.
+        if gd > 0.38 {
+            let n_extra = ((gd.powf(1.65) * 3.0 + core.powf(1.15) * 2.8 + rng.random::<f64>() * gd * 1.5) * p.extras) as usize;
+            for _ in 0..n_extra {
+                let ex = b.extra.clamp_x(cx + rng.random_range(-52.0..=52.0) * gd * cs);
+                let ey = b.extra.clamp_y(cy + rng.random_range(-52.0..=52.0) * gd * cs);
+                let col = if core > 0.42 {
+                    if rng.random::<f64>() < 0.06 { self.ink } else { self.pick_color(rng, u, v, ex, ey, false, true) }
+                } else {
+                    self.pick_color(rng, u, v, ex, ey, true, false)
+                };
+                let w = cell_w * rng.random_range(0.95..=1.3);
+                if core > 0.36 || rng.random::<f64>() < 0.48 {
+                    let rad = rng.random_range(44.0..=108.0) * cs;
+                    let edges = if rng.random::<f64>() < 0.58 { 3 } else { 2 };
+                    self.shard(canvas, rng, ex, ey, rad, edges, w, col);
+                } else {
+                    let rad = rng.random_range(30.0..=68.0) * cs;
+                    let sides = if rng.random::<f64>() < 0.55 { 3 } else { 4 };
+                    let rot = rng.random_range(0.0..=TAU);
+                    let (jit, over) = ((12.0 + gd * 24.0) * cs, (5.0 + gd * 16.0) * cs);
+                    self.poly(canvas, rng, (ex, ey), rad, sides, rot, jit, over, w, col, 0.56);
+                }
+            }
+        }
+    }
+
+    /// A hand-drawn polygon: `sides` corners around (cx, cy), each jittered, joined by marker strokes that
+    /// overshoot the corners. Python: `_poly`.
+    #[allow(clippy::too_many_arguments)]
+    fn poly(
+        &self,
+        canvas: &mut Canvas,
+        rng: &mut Rng,
+        (cx, cy): (f64, f64),
+        rad: f64,
+        sides: usize,
+        rot: f64,
+        jit: f64,
+        over: f64,
+        w: f64,
+        col: Color,
+        taper: f64,
+    ) {
+        if sides == 0 {
+            return;
+        }
+        // Start angle and corner radius, so that `rad` is the half-width of the shape. Squares sit level;
+        // triangles and other shapes point roughly up, with a random lean.
+        let (base, rr) = match sides {
+            4 => (-PI * 0.75, rad * 2f64.sqrt()),
+            3 => (-FRAC_PI_2 + rng.random_range(-0.6..=0.6), rad * 1.18),
+            _ => (-FRAC_PI_2 + rng.random_range(-0.3..=0.3), rad / (PI / sides as f64).cos()),
+        };
+        let s = self.safe;
+        let pts: Vec<(f64, f64)> = (0..sides)
+            .map(|i| {
+                let a = base + rot + TAU * i as f64 / sides as f64;
+                (
+                    s.clamp_x(cx + a.cos() * rr + rng.random_range(-jit..=jit)),
+                    s.clamp_y(cy + a.sin() * rr + rng.random_range(-jit..=jit)),
+                )
+            })
+            .collect();
+        for i in 0..sides {
+            let (x1, y1) = pts[i];
+            let (x2, y2) = pts[(i + 1) % sides];
+            let ln = nonzero((x2 - x1).hypot(y2 - y1));
+            let (ux, uy) = ((x2 - x1) / ln, (y2 - y1) / ln);
+            let o1 = over * rng.random_range(0.3..=1.25);
+            let o2 = over * rng.random_range(0.3..=1.25);
+            let w = w * rng.random_range(0.92..=1.08);
+            self.marker(canvas, rng, (x1 - ux * o1, y1 - uy * o1), (x2 + ux * o2, y2 + uy * o2), col, w, 0.96, taper);
+        }
+    }
+
+    /// A shard: 2 or 3 edges of a broken, irregular triangle around (cx, cy). Python: `_shard`.
+    #[allow(clippy::too_many_arguments)]
+    fn shard(&self, canvas: &mut Canvas, rng: &mut Rng, cx: f64, cy: f64, rad: f64, edges: usize, w: f64, col: Color) {
+        let s = self.safe;
+        let start = rng.random_range(0.0..=TAU);
+        let pts: Vec<(f64, f64)> = (0..3)
+            .map(|i| {
+                let a = start + TAU * i as f64 / 3.0 + rng.random_range(-0.45..=0.45);
+                let rr = rad * rng.random_range(0.65..=1.2);
+                (s.clamp_x(cx + a.cos() * rr), s.clamp_y(cy + a.sin() * rr))
+            })
+            .collect();
+        for i in 0..edges.min(3) {
+            let (x1, y1) = pts[i];
+            let (x2, y2) = pts[(i + 1) % 3];
+            let ln = nonzero((x2 - x1).hypot(y2 - y1));
+            let (ux, uy) = ((x2 - x1) / ln, (y2 - y1) / ln);
+            // Overshoot past the corners, scaled with the cell size. (Python writes the factor as
+            // `min(max(1, cs), cs)`, with a comment saying it should never grow past the reference size,
+            // but that expression is always just `cs`; this keeps what Python actually does.)
+            let o1 = rng.random_range(10.0..=30.0) * self.cs;
+            let o2 = rng.random_range(10.0..=30.0) * self.cs;
+            let a = (s.clamp_x(x1 - ux * o1), s.clamp_y(y1 - uy * o1));
+            let b = (s.clamp_x(x2 + ux * o2), s.clamp_y(y2 + uy * o2));
+            let w = w * rng.random_range(0.88..=1.15);
+            self.marker(canvas, rng, a, b, col, w, 0.92, 0.62);
+        }
     }
 
     // ------------------------------------------------------------ marker
