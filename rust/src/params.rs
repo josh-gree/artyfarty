@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 /// An RGB colour, 0-255 per channel. Python: `tuple[int, int, int]`.
 pub type Color = [u8; 3];
 
+/// A JSON object: parameter key → value.
+pub type JsonMap = serde_json::Map<String, serde_json::Value>;
+
 // ------------------------------------------------------------------ parameters
 
 /// One complete set of parameters.
@@ -250,7 +253,11 @@ impl Params {
     /// These parameters with a JSON object of overrides applied, e.g. `{"cols": 14, "palette": "riso"}`.
     /// Unknown keys and values of the wrong type are errors. Python: `resolve_params`.
     pub fn with_overrides(&self, json: &str) -> Result<Params, serde_json::Error> {
-        let overrides: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json)?;
+        self.with_override_map(serde_json::from_str(json)?)
+    }
+
+    /// Same as `with_overrides`, for overrides that are already a JSON object in memory.
+    pub fn with_override_map(&self, overrides: JsonMap) -> Result<Params, serde_json::Error> {
         let mut merged = serde_json::to_value(self)?;
         merged.as_object_mut().expect("Params serializes to a JSON object").extend(overrides);
         serde_json::from_value(merged)

@@ -2,19 +2,23 @@
 
 mod params;
 mod rng;
+mod universe;
 
 use params::Params;
+use universe::{sample_universe, DEFAULT_MUTATE};
 
 fn main() {
-    // Check: the defaults as JSON, and overrides applied on top.
-    let p = Params::default();
-    println!("{}", serde_json::to_string_pretty(&p).unwrap());
-
-    let shifted = p.with_overrides(r#"{"palette": "riso", "hueShift": 40, "saturation": 0.6}"#).unwrap();
-    println!("riso +40deg x0.6: {:?}", shifted.palette_colors());
-
-    match p.with_overrides(r#"{"colls": 14}"#) {
-        Ok(_) => println!("unexpectedly accepted"),
-        Err(e) => println!("typo rejected: {e}"),
+    // Check: a few universe samples, showing only what differs from the defaults.
+    let defaults = serde_json::to_value(Params::default()).unwrap();
+    for n in [1, 2, 3, 2307] {
+        let sample = serde_json::to_value(sample_universe(n, DEFAULT_MUTATE)).unwrap();
+        let changed: Vec<String> = sample
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(k, v)| defaults[k.as_str()] != **v)
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        println!("sample {n}: {} changed: {}\n", changed.len(), changed.join(" "));
     }
 }
