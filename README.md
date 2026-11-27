@@ -4,18 +4,32 @@ A pure-Python generator for the lazurus marker-grid images: a Schotter-inspired 
 
 ## Setup
 
-Gists are flat, so put the `.py` files in a `lazurus/` package directory first:
+```sh
+python -m venv .venv && . .venv/bin/activate     # Python >= 3.13
+pip install setuptools wheel numpy skia-python
+pip install --no-build-isolation noise           # see note below
+pip install --no-build-isolation -e .
+```
+
+Install notes:
+
+- `noise` ships only an sdist whose `setup.py` breaks under pip's isolated build on Python 3.13
+  (`AttributeError: install_layout`). Installing it with `--no-build-isolation`, after `setuptools` is
+  already in the environment, works.
+- skia-python needs the system EGL library (`libEGL.so.1`). On Debian/Ubuntu: `apt-get install libegl1`.
+
+Usage:
 
 ```sh
-mkdir lazurus && mv *.py lazurus/
-pip install skia-python noise numpy      # Python >= 3.13
-python -m lazurus.cli render                         # defaults, seed 42 -> lazurus-42.png
-python -m lazurus.cli render --seed 7 -o out.png
-python -m lazurus.cli render -u 12 --json            # params from universe sample 12 (+ sidecar JSON)
-python -m lazurus.cli render -p '{"cols":14,"palette":"riso"}' --scale 2
-python -m lazurus.cli sweep -k cols,rings            # one contact sheet per parameter
-python -m lazurus.cli batch -n 500                   # many universe thumbnails (resumable)
+lazurus render                                   # defaults, seed 42 -> lazurus-42.png
+lazurus render --seed 7 -o out.png
+lazurus render -u 12 --json                      # params from universe sample 12 (+ sidecar JSON)
+lazurus render -p '{"cols":14,"palette":"riso"}' --scale 2
+lazurus sweep -k cols,rings                      # one contact sheet per parameter
+lazurus batch -n 500                             # many universe thumbnails (resumable)
 ```
+
+`python -m lazurus.cli ...` works too, without installing the package.
 
 From Python:
 

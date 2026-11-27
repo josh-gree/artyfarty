@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lazurus"
+version = "0.1.0"
+description = "Generator for the lazurus marker-grid images"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = ["skia-python", "noise", "numpy"]
+
+[project.scripts]
+lazurus = "lazurus.cli:main"
+
+[tool.setuptools]
+packages = ["lazurus"]
