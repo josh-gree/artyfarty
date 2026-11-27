@@ -2,10 +2,14 @@
 //! that thickens, distorts, gains colour and shatters into a polychrome nest, overlaid with sweeping
 //! bristled marker strokes.
 //!
-//! So far: the geometry (grid layout, bounds, overlay mapping) and the order→chaos field maths.
+//! So far: the geometry (grid layout, bounds, overlay mapping), the order→chaos field maths, and the
+//! paper and film grain.
+
+use tiny_skia::Pixmap;
 
 use crate::noise::Noise;
 use crate::params::{Color, Field, Params};
+use crate::rng::{self, RngExt};
 
 /// Full-size image width and height in px. `scale` multiplies these.
 pub const W: f64 = 1710.0;
@@ -167,6 +171,73 @@ impl Renderer {
         }
     }
 
+    // ------------------------------------------------------------ render
+
+    /// Render the image at `scale` (1 = 1710x1696). Python: `Renderer.render`.
+    pub fn render(&self, scale: f64) -> Pixmap {
+        let gw = (W * scale).round() as u32;
+        let gh = (H * scale).round() as u32;
+        let mut pixmap = Pixmap::new(gw, gh).expect("image size must not be zero");
+
+        self.paint_paper(&mut pixmap, scale);
+        // The haze, cells, nest, mid-field strokes and hero strokes are drawn here in later steps.
+        self.add_grain(&mut pixmap);
+        pixmap
+    }
+
+    // ------------------------------------------------------------ surface
+
+    /// Fill the image with paper: the paper colour, plus soft blotches ("mottle", from 2D noise), a faint
+    /// diagonal tone shift, and fine per-pixel noise. Python: `_paper`.
+    fn paint_paper(&self, pixmap: &mut Pixmap, scale: f64) {
+        let (gw, gh) = (pixmap.width() as usize, pixmap.height() as usize);
+        let mut rng = rng::stream(self.seed, 6);
+
+        // The blotches and tone change slowly, so they are worked out once per 2x2 block of pixels (a
+        // quarter of the noise lookups) and shared by the 4 pixels in the block. The noise is sampled in
+        // full-size coordinates (x / scale), so the blotches are the same size at any scale.
+        let (bw, bh) = (gw.div_ceil(2), gh.div_ceil(2));
+        let mut block_delta = vec![[0.0f64; 3]; bw * bh];
+        for by in 0..bh {
+            for bx in 0..bw {
+                let (x, y) = ((bx * 2) as f64, (by * 2) as f64);
+                let n = self.noise.get2(x / scale * 0.0025, y / scale * 0.0025);
+                let mottle = (n - 0.5) * 11.0 * self.p.mottle;
+                // Slightly warmer toward the bottom-left, cooler toward the top-right.
+                let tone = (y / gh as f64 - x / gw as f64) * 3.5;
+                block_delta[by * bw + bx] = [mottle + tone, mottle + tone * 0.7, mottle - 1.2 + tone * 0.5];
+            }
+        }
+
+        // `data_mut` is the raw pixel bytes: 4 per pixel (red, green, blue, alpha), row by row.
+        for (i, px) in pixmap.data_mut().chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i % gw, i / gw);
+            let delta = block_delta[(y / 2) * bw + x / 2];
+            let fine = rng.random_range(-2.0..=2.0); // the same for all three channels: brightness only
+            for ch in 0..3 {
+                px[ch] = to_channel(self.paper[ch] as f64 + delta[ch] + fine);
+            }
+            px[3] = 255; // opaque
+        }
+    }
+
+    /// Add film grain: random brightness noise on every pixel of the finished image. Python: `_grain`.
+    fn add_grain(&self, pixmap: &mut Pixmap) {
+        let a = 4.0 * self.p.grain;
+        if a == 0.0 {
+            return;
+        }
+        let mut rng = rng::stream(self.seed, 7);
+        // Every pixel is opaque by now, so the bytes are plain RGB (tiny-skia stores colours
+        // premultiplied by alpha, which only matters for pixels that are not fully opaque).
+        for px in pixmap.data_mut().chunks_exact_mut(4) {
+            let n = rng.random_range(-a..=a);
+            for ch in 0..3 {
+                px[ch] = to_channel(px[ch] as f64 + n);
+            }
+        }
+    }
+
     // ------------------------------------------------------------ overlay mapping
 
     /// Map an x coordinate from the reference frame onto the current grid footprint.
@@ -233,6 +304,12 @@ pub fn constrain(v: f64, lo: f64, hi: f64) -> f64 {
     } else {
         v
     }
+}
+
+/// A colour channel value: clamped to 0..255, then truncated to a whole number (as numpy's `astype(uint8)`
+/// after `clip` does in the Python version).
+fn to_channel(v: f64) -> u8 {
+    v.clamp(0.0, 255.0) as u8
 }
 
 /// Linear interpolation: a at t = 0, b at t = 1.
