@@ -1,6 +1,7 @@
 //! lazurus: generative marker-grid images (Rust port of the Python `lazurus` package).
 
 mod params;
+mod rng;
 
 use params::{Params, Value, build_palette, PARAM_SPACE};
 
@@ -20,4 +21,16 @@ fn main() {
     shifted.set("hueShift", Value::Num(40.0)).unwrap();
     shifted.set("saturation", Value::Num(0.6)).unwrap();
     println!("riso +40deg x0.6: {:?}", build_palette(&shifted));
+
+    // Step 2 check: the same seed gives the same numbers every time.
+    use rng::{IndexedRandom, RngExt, SliceRandom};
+    for _ in 0..2 {
+        let mut r = rng::new(42);
+        let xs: Vec<String> = (0..4).map(|_| format!("{:.6}", r.random::<f64>())).collect();
+        let pick = [7, 8, 9].choose(&mut r).unwrap();
+        let mut deck = [1, 2, 3, 4, 5];
+        deck.shuffle(&mut r);
+        println!("seed 42: {}  uniform(-46, 46) = {:.3}  choice = {pick}  shuffle = {deck:?}",
+                 xs.join(" "), r.random_range(-46.0..=46.0));
+    }
 }
