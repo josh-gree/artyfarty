@@ -1,4 +1,4 @@
-"""Command line: ``lazurus render``, ``show``, ``sweep``, ``batch``."""
+"""Command line: ``lazurus render``, ``show``, ``params``, ``sweep``, ``batch``."""
 
 from __future__ import annotations
 
@@ -11,15 +11,58 @@ import sys
 import time
 from pathlib import Path
 
-from .params import resolve_params, sample_universe
+from .params import DEFAULT_PARAMS, PARAM_SPACE, resolve_params, sample_universe
 from .render import encode_png, render, save_png
 
 
-def _cmd_render(args: argparse.Namespace) -> int:
-    params = sample_universe(args.universe, args.mutate) if args.universe is not None else {}
+_SPACE = {p.key: p for p in PARAM_SPACE}
+
+
+def _parse_sets(pairs: list[str]) -> dict:
+    """Turn ``["cols=14", "palette=riso"]`` into typed overrides, checked against PARAM_SPACE."""
+    out = {}
+    for pair in pairs:
+        key, sep, raw = pair.partition("=")
+        if not sep:
+            raise ValueError(f"expected key=value, got {pair!r}")
+        p = _SPACE.get(key)
+        if p is None:
+            raise ValueError(f"unknown parameter {key!r} (see `lazurus params`)")
+        if p.kind == "enum":
+            if raw not in p.options:
+                raise ValueError(f"{key} must be one of: {', '.join(p.options)}")
+            out[key] = raw
+        else:
+            out[key] = int(raw) if p.kind == "int" else float(raw)
+            lo, hi = p.range
+            if not lo <= out[key] <= hi:
+                print(f"warning: {key}={raw} is outside its usual range {lo} .. {hi}", file=sys.stderr)
+    return out
+
+
+def _base_params(args: argparse.Namespace, universe: int | None) -> dict:
+    params = sample_universe(universe, args.mutate) if universe is not None else {}
     if args.params:
         params.update(json.loads(args.params))
-    params = resolve_params(params)
+    params.update(_parse_sets(args.set))
+    return resolve_params(params)
+
+
+def _cmd_params(args: argparse.Namespace) -> int:
+    group = None
+    for p in PARAM_SPACE:
+        if p.group != group:
+            group = p.group
+            print(f"\n{group}")
+        values = " | ".join(p.options) if p.kind == "enum" else f"{p.range[0]} .. {p.range[1]}"
+        default = DEFAULT_PARAMS[p.key]
+        default = round(default, 3) if isinstance(default, float) else default
+        print(f"  {p.key:<13}{values:<52}default {default:<8} {p.desc}")
+    return 0
+
+
+def _cmd_render(args: argparse.Namespace) -> int:
+    params = _base_params(args, args.universe)
     seed = args.seed
     if seed is None:
         seed = 1000 + args.universe * 37 if args.universe is not None else 42
@@ -68,15 +111,18 @@ def _kitty_image(png: bytes, cols: int) -> str:
 
 def _cmd_show(args: argparse.Namespace) -> int:
     for _ in range(args.n):
-        u = args.universe if args.universe is not None else random.randint(1, 9999)
+        u = None if args.defaults else (args.universe if args.universe is not None else random.randint(1, 9999))
         seed = args.seed if args.seed is not None else random.randint(0, 999_999)
-        params = resolve_params(sample_universe(u, args.mutate))
+        params = _base_params(args, u)
         img = render(params, seed, args.scale)
         term = shutil.get_terminal_size()
         # Cells are roughly twice as tall as wide; keep the (near-square) image within the window height.
         cols = args.cols or max(10, min(term.columns, (term.lines - 2) * 2))
         sys.stdout.write(_kitty_image(encode_png(img), cols) + "\n")
-        print(f"lazurus render -u {u} --seed {seed}")
+        cmd = ["lazurus render", f"--seed {seed}"] + ([f"-u {u}"] if u is not None else [])
+        if args.params:
+            cmd.append(f"-p '{args.params}'")
+        print(" ".join(cmd + args.set))
         sys.stdout.flush()
     return 0
 
@@ -90,6 +136,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("-u", "--universe", type=int, help="draw params from universe sample N")
     r.add_argument("--mutate", type=float, default=0.55, help="universe distance from defaults (default 0.55)")
     r.add_argument("-p", "--params", help='JSON param overrides, e.g. \'{"cols": 14, "palette": "riso"}\'')
+    r.add_argument("set", nargs="*", metavar="key=value", help="param overrides, e.g. cols=14 palette=riso")
     r.add_argument("--scale", type=float, default=1.0, help="render scale; 1 = 1710x1696")
     r.add_argument("-o", "--out", help="output PNG path")
     r.add_argument("--json", action="store_true", help="also write a sidecar JSON with seed and params")
@@ -102,7 +149,13 @@ def main(argv: list[str] | None = None) -> int:
     sh.add_argument("--mutate", type=float, default=0.55, help="universe distance from defaults (default 0.55)")
     sh.add_argument("--scale", type=float, default=0.5, help="render scale (default 0.5)")
     sh.add_argument("--cols", type=int, help="display width in terminal cells (default: fit window)")
+    sh.add_argument("-p", "--params", help="JSON param overrides")
+    sh.add_argument("--defaults", action="store_true", help="start from default params instead of a random universe")
+    sh.add_argument("set", nargs="*", metavar="key=value", help="param overrides, e.g. cols=14 palette=riso")
     sh.set_defaults(func=_cmd_show)
+
+    pp = sub.add_parser("params", help="list every parameter with its range, options and default")
+    pp.set_defaults(func=_cmd_params)
 
     s = sub.add_parser("sweep", help="vary each parameter alone across its range; one contact sheet per parameter")
     s.add_argument("-o", "--out", default="sweeps", help="output directory (default: sweeps)")
