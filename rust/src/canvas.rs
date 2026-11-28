@@ -47,6 +47,22 @@ impl Canvas {
         }
     }
 
+    /// Fill the polygon with corners `points`. Python: a closed `skia.Path` drawn with the fill paint.
+    pub fn polygon(&mut self, points: impl IntoIterator<Item = (f64, f64)>, color: Rgba) {
+        let mut pb = PathBuilder::new();
+        for (i, (x, y)) in points.into_iter().enumerate() {
+            if i == 0 {
+                pb.move_to(x as f32, y as f32);
+            } else {
+                pb.line_to(x as f32, y as f32);
+            }
+        }
+        pb.close();
+        if let Some(path) = pb.finish() {
+            self.pixmap.fill_path(&path, &paint(color), FillRule::Winding, self.transform, None);
+        }
+    }
+
     /// Stroke a line through `points` with round ends. Python: a `skia.Path` of `lineTo`s drawn with
     /// the round-capped stroke paint.
     pub fn polyline(&mut self, points: impl IntoIterator<Item = (f64, f64)>, width: f64, color: Rgba) {

@@ -1,12 +1,10 @@
 //! The renderer (port of `lazurus/render.py`): a Schotter-inspired grid of concentric hand-drawn polygons
 //! that thickens, distorts, gains colour and shatters into a polychrome nest, overlaid with sweeping
 //! bristled marker strokes.
-//!
-//! So far: everything except the pastel haze.
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use tiny_skia::Pixmap;
+use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
 use crate::canvas::{rgba, Canvas};
 use crate::noise::Noise;
@@ -40,6 +38,14 @@ const NEST_COLORS: &[usize] = &[0, 0, 1, 1, 2, 3, 4, 4, 5, 5, 5, 6, 6, 6, 7, 7, 
 const TL_WARM_COLORS: &[usize] = &[0, 0, 0, 1];
 /// Accent rings in other calm cells, and colours on the calm side generally: mostly reds.
 const TL_ACCENT_COLORS: &[usize] = &[0, 0, 0, 0, 1, 1, 2, 3, 6, 8];
+
+/// The haze's pastel tints (fixed; not taken from the palette).
+const HAZE_COLORS: &[Color] = &[[122, 162, 202], [148, 170, 200], [170, 146, 192], [216, 174, 144],
+    [140, 182, 176], [206, 158, 172], [182, 188, 174]];
+
+/// How far inside the safe rectangle the haze starts to fade, and the width (Gaussian sigma = FEATHER / 2)
+/// of the fade, in full-size px.
+const FEATHER: f64 = 70.0;
 
 /// A family of overlay strokes, in reference-frame coordinates: each stroke is centred somewhere in the
 /// `cx` × `cy` box, at an angle in `angle` (radians), with a length and width drawn from their ranges.
@@ -243,9 +249,11 @@ impl Renderer {
         let mut pixmap = Pixmap::new(gw, gh).expect("image size must not be zero");
 
         self.paint_paper(&mut pixmap, scale);
-        let mut canvas = Canvas::new(pixmap, scale);
         // Each layer draws from its own random stream (k = 1..5), so changing one layer's randomness does
-        // not reshuffle the others. The haze (stream 1) is drawn here in a later step.
+        // not reshuffle the others.
+        let haze = self.haze_layer(gw, gh, scale); // stream 1
+        pixmap.draw_pixmap(0, 0, haze.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        let mut canvas = Canvas::new(pixmap, scale);
         let mut rng = rng::stream(self.seed, 2);
         for r in 0..self.rows {
             for c in 0..self.cols {
@@ -599,6 +607,62 @@ impl Renderer {
         }
     }
 
+    // ------------------------------------------------------------ haze
+
+    /// The pastel haze: translucent pastel triangles and circles washed behind the chaos region, drawn on
+    /// their own transparent layer, then faded out softly before the border. Python: `_pastel_haze`.
+    fn haze_layer(&self, width: u32, height: u32, scale: f64) -> Pixmap {
+        let layer = Pixmap::new(width, height).expect("image size must not be zero");
+        let mut canvas = Canvas::new(layer, scale);
+        let mut rng = rng::stream(self.seed, 1);
+        let (p, l) = (&self.p, self.l);
+
+        // Triangles ("facets"), in two clusters: a tall band on the right and a wide band along the bottom
+        // (positions in the reference frame, mapped onto the grid like the overlays).
+        for _ in 0..(82.0 * p.haze).round_ties_even() as usize {
+            let right = rng.random::<f64>() < 0.48;
+            let cx = self.mx(if right { rng.random_range(1340.0..=W + 150.0) } else { rng.random_range(760.0..=W + 130.0) });
+            let cy = self.my(if right { rng.random_range(500.0..=H + 120.0) } else { rng.random_range(1200.0..=H + 150.0) });
+            let [r, g, b] = HAZE_COLORS.choose(&mut rng).unwrap().map(f64::from);
+            let rad = rng.random_range(140.0..=360.0) * l;
+            let a0 = rng.random_range(0.0..=TAU);
+            let color = rgba(r, g, b, rng.random_range(0.032..=0.068));
+            let corners: Vec<(f64, f64)> = (0..3)
+                .map(|k| {
+                    let a = a0 + TAU * k as f64 / 3.0 + rng.random_range(-0.4..=0.4);
+                    let rr = rad * rng.random_range(0.6..=1.2);
+                    (cx + a.cos() * rr, cy + a.sin() * rr)
+                })
+                .collect();
+            canvas.polygon(corners, color);
+        }
+        // Soft round blooms toward the chaos corner.
+        for _ in 0..(34.0 * p.haze).round_ties_even() as usize {
+            let cx = self.mx(rng.random_range(1160.0..=W + 90.0));
+            let cy = self.my(rng.random_range(940.0..=H + 90.0));
+            let [r, g, b] = HAZE_COLORS.choose(&mut rng).unwrap().map(f64::from);
+            let color = rgba(r, g, b, rng.random_range(0.028..=0.055));
+            canvas.circle(cx, cy, rng.random_range(55.0..=175.0) * l, color);
+        }
+
+        // Fade the layer out toward the border: multiply every pixel by a mask that is 1 well inside the
+        // safe rectangle (inset by FEATHER) and falls smoothly to 0 outside it.
+        let mut layer = canvas.into_pixmap();
+        let s = self.safe;
+        let column_keep: Vec<f64> =
+            (0..width).map(|x| blurred_box((x as f64 + 0.5) / scale, s.x0 + FEATHER, s.x1 - FEATHER)).collect();
+        let row_keep: Vec<f64> =
+            (0..height).map(|y| blurred_box((y as f64 + 0.5) / scale, s.y0 + FEATHER, s.y1 - FEATHER)).collect();
+        for (i, px) in layer.data_mut().chunks_exact_mut(4).enumerate() {
+            let keep = column_keep[i % width as usize] * row_keep[i / width as usize];
+            // The bytes are premultiplied by alpha, so fading means scaling all four of them.
+            for v in px.iter_mut() {
+                *v = (*v as f64 * keep).round() as u8;
+            }
+        }
+        layer
+    }
+
     // ------------------------------------------------------------ marker
 
     /// One bristled felt-tip / paint-marker stroke from `a` to `b`, `w` px wide. `alpha` is its opacity
@@ -929,6 +993,14 @@ pub fn clip_segment([x1, y1, x2, y2]: [f64; 4], r: Rect) -> Option<[f64; 4]> {
     Some([x1 + t0 * dx, y1 + t0 * dy, x1 + t1 * dx, y1 + t1 * dy])
 }
 
+/// A box from `lo` to `hi` (1 inside, 0 outside) blurred with a Gaussian of sigma FEATHER / 2, evaluated
+/// at `x`. This is exactly what Python gets by blurring the haze's mask with Skia's blur filter, computed
+/// directly: the blur of a step edge is the Gaussian's cumulative distribution, written with `erf`.
+fn blurred_box(x: f64, lo: f64, hi: f64) -> f64 {
+    let k = (FEATHER / 2.0) * std::f64::consts::SQRT_2;
+    (0.5 * (libm::erf((x - lo) / k) - libm::erf((x - hi) / k))).max(0.0)
+}
+
 /// Linear interpolation: a at t = 0, b at t = 1.
 pub fn lerp(a: f64, b: f64, t: f64) -> f64 {
     a + (b - a) * t
@@ -985,6 +1057,15 @@ mod tests {
         assert_eq!(clip_segment([2.0, 2.0, 8.0, 8.0], r), Some([2.0, 2.0, 8.0, 8.0])); // inside: unchanged
         assert_eq!(clip_segment([-5.0, 5.0, 15.0, 5.0], r), Some([0.0, 5.0, 10.0, 5.0])); // crosses: trimmed
         assert_eq!(clip_segment([-5.0, -5.0, -1.0, 20.0], r), None); // outside
+    }
+
+    #[test]
+    fn blurred_box_fades_across_its_edges() {
+        let (lo, hi) = (200.0, 1500.0);
+        assert!(blurred_box(850.0, lo, hi) > 0.9999); // deep inside: kept
+        assert!((blurred_box(lo, lo, hi) - 0.5).abs() < 1e-6); // on an edge: half
+        assert!(blurred_box(lo - 3.0 * FEATHER, lo, hi) < 1e-4); // well outside: gone
+        assert!(blurred_box(lo - 10.0, lo, hi) < blurred_box(lo + 10.0, lo, hi)); // rising inward
     }
 
     #[test]
