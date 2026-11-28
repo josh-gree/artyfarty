@@ -496,9 +496,7 @@ mod tests {
         let json = serde_json::to_value(Params::default()).unwrap();
         let struct_keys: Vec<&str> = json.as_object().unwrap().keys().map(|k| k.as_str()).collect();
         let table_keys: Vec<&str> = PARAM_SPACE.iter().map(|p| p.key).collect();
-        let mut sorted = table_keys.clone();
-        sorted.sort();
-        assert_eq!(struct_keys, sorted); // serde_json's map is sorted by key
+        assert_eq!(struct_keys, table_keys); // serde_json keeps field order (the `preserve_order` feature)
         assert_eq!(table_keys.len(), 44);
         assert_eq!(PARAM_SPACE.iter().filter(|p| p.late).count(), 2);
     }
