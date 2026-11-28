@@ -1,15 +1,18 @@
-"""Command line: ``lazurus render``."""
+"""Command line: ``lazurus render``, ``show``, ``sweep``, ``batch``."""
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
+import random
+import shutil
 import sys
 import time
 from pathlib import Path
 
 from .params import resolve_params, sample_universe
-from .render import render, save_png
+from .render import encode_png, render, save_png
 
 
 def _cmd_render(args: argparse.Namespace) -> int:
@@ -51,8 +54,31 @@ def _cmd_batch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _kitty_image(png: bytes, cols: int) -> str:
+    """Escape sequence that draws a PNG inline with the kitty graphics protocol, `cols` cells wide."""
+    data = base64.standard_b64encode(png)
+    chunks = [data[i:i + 4096] for i in range(0, len(data), 4096)]
+    out = []
+    for i, chunk in enumerate(chunks):
+        more = int(i < len(chunks) - 1)
+        head = f"a=T,f=100,q=2,c={cols},m={more}" if i == 0 else f"m={more}"
+        out.append(f"\033_G{head};{chunk.decode()}\033\\")
+    return "".join(out)
 
 
+def _cmd_show(args: argparse.Namespace) -> int:
+    for _ in range(args.n):
+        u = args.universe if args.universe is not None else random.randint(1, 9999)
+        seed = args.seed if args.seed is not None else random.randint(0, 999_999)
+        params = resolve_params(sample_universe(u, args.mutate))
+        img = render(params, seed, args.scale)
+        term = shutil.get_terminal_size()
+        # Cells are roughly twice as tall as wide; keep the (near-square) image within the window height.
+        cols = args.cols or max(10, min(term.columns, (term.lines - 2) * 2))
+        sys.stdout.write(_kitty_image(encode_png(img), cols) + "\n")
+        print(f"lazurus render -u {u} --seed {seed}")
+        sys.stdout.flush()
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -68,6 +94,15 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("-o", "--out", help="output PNG path")
     r.add_argument("--json", action="store_true", help="also write a sidecar JSON with seed and params")
     r.set_defaults(func=_cmd_render)
+
+    sh = sub.add_parser("show", help="render a random sample straight into a kitty terminal (no file written)")
+    sh.add_argument("-n", type=int, default=1, help="how many images (default 1)")
+    sh.add_argument("-u", "--universe", type=int, help="universe sample (default: random)")
+    sh.add_argument("--seed", type=int, help="random seed (default: random)")
+    sh.add_argument("--mutate", type=float, default=0.55, help="universe distance from defaults (default 0.55)")
+    sh.add_argument("--scale", type=float, default=0.5, help="render scale (default 0.5)")
+    sh.add_argument("--cols", type=int, help="display width in terminal cells (default: fit window)")
+    sh.set_defaults(func=_cmd_show)
 
     s = sub.add_parser("sweep", help="vary each parameter alone across its range; one contact sheet per parameter")
     s.add_argument("-o", "--out", default="sweeps", help="output directory (default: sweeps)")

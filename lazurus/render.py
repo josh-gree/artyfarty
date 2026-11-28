@@ -617,12 +617,17 @@ def render(params: dict[str, Any] | None = None, seed: int = 42, scale: float = 
     return Renderer(params, seed).render(scale)
 
 
-def save_png(img: np.ndarray, path: str | Path) -> Path:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+def encode_png(img: np.ndarray) -> bytes:
+    """Encode an RGBA uint8 array as PNG bytes."""
     image = skia.Image.fromarray(np.ascontiguousarray(img), colorType=skia.kRGBA_8888_ColorType)
     data = image.encodeToData(skia.kPNG, 100)
     if data is None:
-        raise OSError(f"failed to encode PNG for {path}")
-    path.write_bytes(bytes(data))
+        raise OSError("failed to encode PNG")
+    return bytes(data)
+
+
+def save_png(img: np.ndarray, path: str | Path) -> Path:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(encode_png(img))
     return path
