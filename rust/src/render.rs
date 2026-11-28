@@ -2,8 +2,7 @@
 //! that thickens, distorts, gains colour and shatters into a polychrome nest, overlaid with sweeping
 //! bristled marker strokes.
 //!
-//! So far: the geometry, the order→chaos field maths, the paper and film grain, the marker stroke, and the
-//! grid of cells.
+//! So far: everything except the pastel haze.
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -12,7 +11,7 @@ use tiny_skia::Pixmap;
 use crate::canvas::{rgba, Canvas};
 use crate::noise::Noise;
 use crate::params::{Color, Field, Params};
-use crate::rng::{self, IndexedRandom, Rng, RngExt};
+use crate::rng::{self, IndexedRandom, Rng, RngExt, SliceRandom};
 
 /// Full-size image width and height in px. `scale` multiplies these.
 pub const W: f64 = 1710.0;
@@ -41,6 +40,56 @@ const NEST_COLORS: &[usize] = &[0, 0, 1, 1, 2, 3, 4, 4, 5, 5, 5, 6, 6, 6, 7, 7, 
 const TL_WARM_COLORS: &[usize] = &[0, 0, 0, 1];
 /// Accent rings in other calm cells, and colours on the calm side generally: mostly reds.
 const TL_ACCENT_COLORS: &[usize] = &[0, 0, 0, 0, 1, 1, 2, 3, 6, 8];
+
+/// A family of overlay strokes, in reference-frame coordinates: each stroke is centred somewhere in the
+/// `cx` × `cy` box, at an angle in `angle` (radians), with a length and width drawn from their ranges.
+struct StrokeFamily {
+    /// How many strokes at `heroes = 1` (hero strokes only).
+    count: u32,
+    cx: (f64, f64),
+    cy: (f64, f64),
+    angle: (f64, f64),
+    length: (f64, f64),
+    width: (f64, f64),
+    /// Palette slots: picked at random (mid strokes) or cycled through (hero strokes).
+    colors: &'static [usize],
+}
+
+impl StrokeFamily {
+    fn centre(&self, rng: &mut Rng) -> (f64, f64) {
+        (uniform(rng, self.cx), uniform(rng, self.cy))
+    }
+}
+
+/// A random value in the range (lo, hi). Python: `rnd.uniform(*range)`.
+fn uniform(rng: &mut Rng, (lo, hi): (f64, f64)) -> f64 {
+    rng.random_range(lo..=hi)
+}
+
+const fn family(count: u32, cx: (f64, f64), cy: (f64, f64), angle: (f64, f64), length: (f64, f64), width: (f64, f64), colors: &'static [usize]) -> StrokeFamily {
+    StrokeFamily { count, cx, cy, angle, length, width, colors }
+}
+
+/// The four mid-field strokes, in order: green (steep), blue, pink, red.
+const MID_STROKES: [StrokeFamily; 4] = [
+    family(1, (690.0, 760.0), (580.0, 665.0), (FRAC_PI_2 - 0.10, FRAC_PI_2 + 0.10), (220.0, 285.0), (18.0, 23.0), &[7]),
+    family(1, (870.0, 960.0), (515.0, 585.0), (-0.52, -0.32), (270.0, 345.0), (18.0, 23.0), &[3, 4]),
+    family(1, (645.0, 745.0), (735.0, 825.0), (0.72, 0.92), (330.0, 420.0), (18.0, 23.0), &[9]),
+    family(1, (885.0, 985.0), (815.0, 915.0), (0.88, 1.12), (280.0, 370.0), (16.0, 21.0), &[0, 1]),
+];
+
+/// The hero stroke families: 11 strokes at `heroes = 1`.
+const HERO_STROKES: [StrokeFamily; 9] = [
+    family(1, (1180.0, 1340.0), (1015.0, 1095.0), (-0.24, -0.05), (440.0, 560.0), (42.0, 52.0), &[10]),
+    family(1, (1280.0, 1440.0), (985.0, 1065.0), (0.10, 0.34), (380.0, 480.0), (42.0, 52.0), &[3]),
+    family(1, (1180.0, 1340.0), (1180.0, 1275.0), (-0.62, -0.34), (390.0, 500.0), (40.0, 50.0), &[4]),
+    family(2, (1060.0, 1240.0), (1170.0, 1340.0), (0.58, 0.86), (520.0, 680.0), (36.0, 46.0), &[2, 2]),
+    family(1, (1260.0, 1420.0), (1265.0, 1365.0), (-0.30, -0.08), (460.0, 590.0), (38.0, 48.0), &[0, 1]),
+    family(1, (1340.0, 1490.0), (960.0, 1120.0), (-1.05, -0.78), (440.0, 560.0), (34.0, 44.0), &[5, 1]),
+    family(1, (1340.0, 1480.0), (1410.0, 1520.0), (-1.06, -0.78), (500.0, 640.0), (36.0, 46.0), &[0, 2]),
+    family(1, (920.0, 1060.0), (1455.0, 1555.0), (-1.10, -0.82), (460.0, 580.0), (34.0, 44.0), &[6]),
+    family(2, (1040.0, 1210.0), (1430.0, 1530.0), (1.38, 1.66), (420.0, 540.0), (34.0, 44.0), &[5, 0]),
+];
 
 /// An axis-aligned rectangle, from (x0, y0) to (x1, y1).
 #[derive(Debug, Clone, Copy)]
@@ -196,14 +245,16 @@ impl Renderer {
         self.paint_paper(&mut pixmap, scale);
         let mut canvas = Canvas::new(pixmap, scale);
         // Each layer draws from its own random stream (k = 1..5), so changing one layer's randomness does
-        // not reshuffle the others. The haze (1), nest (3), mid-field strokes (4) and hero strokes (5) are
-        // drawn here in later steps.
+        // not reshuffle the others. The haze (stream 1) is drawn here in a later step.
         let mut rng = rng::stream(self.seed, 2);
         for r in 0..self.rows {
             for c in 0..self.cols {
                 self.draw_cell(&mut canvas, &mut rng, c, r);
             }
         }
+        self.shatter_nest(&mut canvas, &mut rng::stream(self.seed, 3));
+        self.mid_field_strokes(&mut canvas, &mut rng::stream(self.seed, 4));
+        self.hero_strokes(&mut canvas, &mut rng::stream(self.seed, 5));
         let mut pixmap = canvas.into_pixmap();
         self.add_grain(&mut pixmap);
         pixmap
@@ -461,6 +512,90 @@ impl Renderer {
             let b = (s.clamp_x(x2 + ux * o2), s.clamp_y(y2 + uy * o2));
             let w = w * rng.random_range(0.88..=1.15);
             self.marker(canvas, rng, a, b, col, w, 0.92, 0.62);
+        }
+    }
+
+    // ------------------------------------------------------------ overlays
+    //
+    // The overlay strokes were placed by hand in the reference frame (see LEG_X0 etc.); `overlay` maps them
+    // onto the current grid with `mx` / `my` and scales their width by `l`.
+
+    /// A marker stroke given in reference-frame coordinates. Python: `_overlay`.
+    #[allow(clippy::too_many_arguments)]
+    fn overlay(&self, canvas: &mut Canvas, rng: &mut Rng, (x1, y1): (f64, f64), (x2, y2): (f64, f64), col: Color, w: f64, alpha: f64, taper: f64) {
+        let (a, b) = ((self.mx(x1), self.my(y1)), (self.mx(x2), self.my(y2)));
+        self.marker(canvas, rng, a, b, col, w * self.l, alpha, taper);
+    }
+
+    /// The shatter nest: a tangle of short, thick, mostly coloured strokes around the chaos focus, many
+    /// crossed by a second stroke. Python: `_shatter_nest`.
+    fn shatter_nest(&self, canvas: &mut Canvas, rng: &mut Rng) {
+        // Keep stroke ends inside the nest's region of the reference frame.
+        let cx = |x: f64| constrain(x, 780.0, 1648.0);
+        let cy = |y: f64| constrain(y, 800.0, 1665.0);
+        for _ in 0..self.p.nest {
+            // A centre biased toward the far corner of the region (the power < 1 pushes values up).
+            let rx = lerp(900.0, 1615.0, rng.random::<f64>().powf(0.74));
+            let ry = lerp(940.0, 1625.0, rng.random::<f64>().powf(0.74));
+            // Thin out the near corner, so the nest fades in rather than starting with a hard edge.
+            if (rx - 900.0) + (ry - 940.0) < 340.0 && rng.random::<f64>() < 0.76 {
+                continue;
+            }
+            let col = if rng.random::<f64>() < 0.04 { self.ink } else { self.palette[*NEST_COLORS.choose(rng).unwrap()] };
+            let a = rng.random_range(0.0..=TAU);
+            let ln = rng.random_range(95.0..=225.0);
+            let w = rng.random_range(14.0..=22.0);
+            let (x1, y1) = (cx(rx - a.cos() * ln * 0.5), cy(ry - a.sin() * ln * 0.5));
+            let (x2, y2) = (cx(rx + a.cos() * ln * 0.5), cy(ry + a.sin() * ln * 0.5));
+            self.overlay(canvas, rng, (x1, y1), (x2, y2), col, w, 0.93, 0.62);
+
+            // About half the strokes get a shorter crossing stroke in the same colour.
+            if rng.random::<f64>() < 0.48 {
+                let turn = rng.random_range(0.65..=1.5) * if rng.random::<f64>() < 0.5 { 1.0 } else { -1.0 };
+                let a2 = a + turn;
+                let ln2 = ln * rng.random_range(0.55..=0.92);
+                let mx = lerp(x1, x2, rng.random_range(0.2..=0.8));
+                let my = lerp(y1, y2, rng.random_range(0.2..=0.8));
+                let w2 = w * rng.random_range(0.86..=1.05);
+                let a = (cx(mx - a2.cos() * ln2 * 0.5), cy(my - a2.sin() * ln2 * 0.5));
+                let b = (cx(mx + a2.cos() * ln2 * 0.5), cy(my + a2.sin() * ln2 * 0.5));
+                self.overlay(canvas, rng, a, b, col, w2, 0.92, 0.62);
+            }
+        }
+    }
+
+    /// Up to four medium strokes that reach from the chaos into the middle of the grid, so colour does not
+    /// stop abruptly. Python: `_mid_field_strokes`.
+    fn mid_field_strokes(&self, canvas: &mut Canvas, rng: &mut Rng) {
+        for f in MID_STROKES.iter().take(self.p.mid_strokes as usize) {
+            let (c, a, ln) = (f.centre(rng), uniform(rng, f.angle), uniform(rng, f.length));
+            let col = self.palette[*f.colors.choose(rng).unwrap()];
+            let w = uniform(rng, f.width);
+            let (dx, dy) = (a.cos() * ln * 0.5, a.sin() * ln * 0.5);
+            self.overlay(canvas, rng, (c.0 - dx, c.1 - dy), (c.0 + dx, c.1 + dy), col, w, 0.95, 0.54);
+        }
+    }
+
+    /// The hero strokes: giant sweeping strokes across the chaos region, drawn last and in shuffled order
+    /// so the families overlap each other unpredictably. Python: `_hero_strokes`.
+    fn hero_strokes(&self, canvas: &mut Canvas, rng: &mut Rng) {
+        let cx = |x: f64| constrain(x, 740.0, 1645.0);
+        let cy = |y: f64| constrain(y, 790.0, H + 30.0);
+        let mut strokes = Vec::new();
+        for f in HERO_STROKES {
+            // Python's round() rounds halves to even (2.5 -> 2), so round_ties_even keeps the same counts.
+            let count = (f.count as f64 * self.p.heroes).round_ties_even() as usize;
+            for i in 0..count {
+                let (c, a, ln) = (f.centre(rng), uniform(rng, f.angle), uniform(rng, f.length));
+                let w = uniform(rng, f.width) * self.p.hero_width;
+                let col = self.palette[f.colors[i % f.colors.len()]]; // cycle through the family's colours
+                let (dx, dy) = (a.cos() * ln * 0.5, a.sin() * ln * 0.5);
+                strokes.push(((cx(c.0 - dx), cy(c.1 - dy)), (cx(c.0 + dx), cy(c.1 + dy)), w, col));
+            }
+        }
+        strokes.shuffle(rng);
+        for (a, b, w, col) in strokes {
+            self.overlay(canvas, rng, a, b, col, w, 0.90, 0.48);
         }
     }
 
@@ -850,6 +985,12 @@ mod tests {
         assert_eq!(clip_segment([2.0, 2.0, 8.0, 8.0], r), Some([2.0, 2.0, 8.0, 8.0])); // inside: unchanged
         assert_eq!(clip_segment([-5.0, 5.0, 15.0, 5.0], r), Some([0.0, 5.0, 10.0, 5.0])); // crosses: trimmed
         assert_eq!(clip_segment([-5.0, -5.0, -1.0, 20.0], r), None); // outside
+    }
+
+    #[test]
+    fn eleven_hero_strokes_at_default() {
+        // The `heroes` parameter docs promise 11 strokes at heroes = 1.
+        assert_eq!(HERO_STROKES.iter().map(|f| f.count).sum::<u32>(), 11);
     }
 
     #[test]
